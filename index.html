@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>HL Charts</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@600&display=swap" rel="stylesheet">
+<script src="https://unpkg.com/lightweight-charts@5.4.0/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+:root{
+  color-scheme:light;
+  --bg:#f7f9fa; --panel:#ffffff; --ink:#14232b; --muted:#647780; --line:#dde5e8;
+  --up:#0f8f7e; --down:#cf4456; --accent:#1c6f9c; --grid:#edf1f3;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    color-scheme:dark;
+    --bg:#0f1c22; --panel:#152730; --ink:#e4eef0; --muted:#8aa2aa; --line:#243b45;
+    --up:#35c2ac; --down:#ef6b7b; --accent:#6cc4ee; --grid:#192d36;
+  }
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{background:var(--bg);color:var(--ink);font:14px/1.4 "IBM Plex Sans",system-ui,sans-serif;
+  display:flex;flex-direction:column;height:100dvh;overflow:hidden;font-variant-numeric:tabular-nums}
+button,input{font:inherit;color:inherit}
+button{background:none;border:0;cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+
+header{display:flex;flex-wrap:wrap;align-items:center;gap:8px 20px;padding:8px 12px;
+  padding-top:max(8px,env(safe-area-inset-top));background:var(--panel);border-bottom:1px solid var(--line)}
+#symbolBtn{font:600 22px/1.2 "IBM Plex Sans Condensed",sans-serif;border:1px solid var(--line);border-radius:6px;padding:4px 12px}
+#symbolBtn::after{content:"";display:inline-block;margin-left:10px;vertical-align:middle;
+  border:5px solid transparent;border-top-color:var(--muted);transform:translateY(3px)}
+.quote{display:flex;align-items:baseline;gap:10px}
+#price{font-size:20px;font-weight:600}
+#timeframes{display:flex;gap:2px;margin-left:auto}
+#timeframes button{padding:6px 10px;border-radius:5px;color:var(--muted);font-weight:500}
+#timeframes button[aria-pressed="true"]{background:var(--ink);color:var(--panel)}
+.up{color:var(--up)} .down{color:var(--down)}
+
+main{flex:1;position:relative;min-height:0}
+#chart{position:absolute;inset:0}
+#legend{position:absolute;top:8px;left:12px;right:80px;z-index:3;pointer-events:none;font-size:12px;color:var(--muted)}
+#legend span{margin-right:10px;white-space:nowrap}
+#status{position:absolute;inset:0;z-index:4;display:none;place-content:center;text-align:center;padding:24px;color:var(--muted);pointer-events:none}
+#status.show{display:grid}
+#status button{pointer-events:auto;margin-top:10px;color:var(--accent);font-weight:600}
+footer{display:flex;justify-content:space-between;padding:4px 12px;padding-bottom:max(4px,env(safe-area-inset-bottom));
+  font-size:12px;color:var(--muted);border-top:1px solid var(--line)}
+
+dialog{margin:8vh auto 0;width:min(460px,94vw);height:min(560px,80dvh);border:1px solid var(--line);
+  border-radius:10px;background:var(--panel);color:var(--ink);overflow:hidden}
+dialog[open]{display:flex;flex-direction:column}
+dialog::backdrop{background:rgb(0 0 0/.45)}
+#search{width:100%;padding:14px;background:none;border:0;border-bottom:1px solid var(--line);font-size:16px}
+#tabs{display:flex;gap:16px;padding:0 14px;border-bottom:1px solid var(--line)}
+#tabs button{padding:8px 0;color:var(--muted);border-bottom:2px solid transparent}
+#tabs button[aria-pressed="true"]{color:var(--ink);border-bottom-color:var(--accent)}
+#list{overflow:auto;flex:1;list-style:none}
+#list button{display:grid;grid-template-columns:1fr auto 80px;gap:12px;width:100%;padding:9px 14px;text-align:left}
+#list button:hover,#list button.sel{background:var(--grid)}
+#list small{color:var(--muted)}
+#list .vol{text-align:right;color:var(--muted)}
+#list .empty{padding:14px;color:var(--muted)}
+</style>
+</head>
+<body>
+<header>
+  <button id="symbolBtn" aria-haspopup="dialog">BTC</button>
+  <div class="quote"><span id="price">–</span><span id="change"></span></div>
+  <nav id="timeframes" aria-label="Timeframe"></nav>
+</header>
+<main>
+  <div id="chart"></div>
+  <div id="legend"></div>
+  <div id="status" role="status"></div>
+</main>
+<footer><span>Times in UTC</span><span id="live">Connecting</span></footer>
+
+<dialog id="picker" aria-label="Choose a market">
+  <input id="search" placeholder="Search markets (BTC, TSLA, GOLD)" autocomplete="off" spellcheck="false">
+  <div id="tabs"></div>
+  <ul id="list"></ul>
+</dialog>
+
+<script>
+"use strict";
+const API = "https://api.hyperliquid.xyz/info";
+const WS_URL = "wss://api.hyperliquid.xyz/ws";
+const TF = {"5m":3e5,"15m":9e5,"30m":18e5,"1h":36e5,"4h":144e5,"1d":864e5};
+const BATCH = 1500;               // candles per request
+const $ = id => document.getElementById(id);
+
+// Symbol and timeframe live in the URL, so a bookmark reopens the same chart
+const hash = new URLSearchParams(location.hash.slice(1));
+const state = {
+  coin: hash.get("s") || "BTC",
+  tf: TF[hash.get("tf")] ? hash.get("tf") : "1h",
+  candles: [], seq: 0, loadingOlder: false, noMore: false, ready: false
+};
+let markets = [], tab = "All";
+
+async function info(body){
+  const r = await fetch(API,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  if(!r.ok) throw new Error(r.status === 429 ? "Rate limited by Hyperliquid. Wait a few seconds." : "Hyperliquid returned error " + r.status);
+  return r.json();
+}
+
+/* ---------- chart ---------- */
+const LC = window.LightweightCharts;
+let chart, candleSeries, volumeSeries;
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+function buildChart(){
+  chart = LC.createChart($("chart"),{autoSize:true, crosshair:{mode:LC.CrosshairMode.Normal},
+    timeScale:{timeVisible:true, secondsVisible:false, rightOffset:6}});
+  candleSeries = chart.addSeries(LC.CandlestickSeries,{borderVisible:false});
+  volumeSeries = chart.addSeries(LC.HistogramSeries,{priceScaleId:"vol", priceFormat:{type:"volume"},
+    priceLineVisible:false, lastValueVisible:false});
+  chart.priceScale("vol").applyOptions({scaleMargins:{top:.82,bottom:0}});
+  candleSeries.priceScale().applyOptions({scaleMargins:{top:.08,bottom:.2}});
+  theme();
+  chart.subscribeCrosshairMove(p => {
+    const c = p.time ? state.candles.find(x => x.time === p.time) : null;
+    legend(c || state.candles.at(-1));
+  });
+  chart.timeScale().subscribeVisibleLogicalRangeChange(r => { if(r && r.from < 50) loadOlder(); });
+}
+
+function theme(){
+  chart.applyOptions({
+    layout:{background:{color:css("--bg")}, textColor:css("--muted"), fontFamily:"IBM Plex Sans, sans-serif"},
+    grid:{vertLines:{color:css("--grid")}, horzLines:{color:css("--grid")}},
+    rightPriceScale:{borderColor:css("--line")}, timeScale:{borderColor:css("--line")}
+  });
+  candleSeries.applyOptions({upColor:css("--up"),downColor:css("--down"),wickUpColor:css("--up"),wickDownColor:css("--down")});
+  volumeSeries.setData(state.candles.map(volBar));
+}
+
+const parse = k => ({time:k.t/1000, open:+k.o, high:+k.h, low:+k.l, close:+k.c, volume:+k.v});
+const volBar = c => ({time:c.time, value:c.volume, color:css(c.close >= c.open ? "--up" : "--down") + "59"});
+
+// Decimals needed to show about 5 significant figures
+const decimals = p => p > 0 ? Math.min(10, Math.max(2, 4 - Math.floor(Math.log10(p)))) : 2;
+const fmt = p => p.toLocaleString("en-US",{minimumFractionDigits:decimals(p), maximumFractionDigits:decimals(p)});
+const compact = n => new Intl.NumberFormat("en-US",{notation:"compact",maximumFractionDigits:2}).format(n);
+
+function legend(c){
+  if(!c){ $("legend").textContent = ""; return; }
+  const pct = (c.close/c.open - 1)*100, cls = pct >= 0 ? "up" : "down";
+  $("legend").innerHTML = ["O","H","L","C"].map((k,i) =>
+    `<span>${k} <b class="${cls}">${fmt([c.open,c.high,c.low,c.close][i])}</b></span>`).join(" ") +
+    ` <span class="${cls}">${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%</span> <span>Vol ${compact(c.volume)}</span>`;
+}
+
+function header(){
+  const m = markets.find(x => x.coin === state.coin);
+  const name = m ? m.label : state.coin.replace("xyz:","");
+  $("symbolBtn").textContent = name;
+  const last = state.candles.at(-1);
+  if(!last){ $("price").textContent = "–"; $("change").textContent = ""; document.title = name + " | HL Charts"; return; }
+  $("price").textContent = fmt(last.close);
+  document.title = `${fmt(last.close)} ${name}`;
+  if(m && m.prev){
+    const pct = (last.close/m.prev - 1)*100;
+    $("change").className = pct >= 0 ? "up" : "down";
+    $("change").textContent = `${pct >= 0 ? "+" : ""}${pct.toFixed(2)}% 24h`;
+  } else $("change").textContent = "";
+}
+
+function status(msg, retry){
+  const el = $("status");
+  el.className = msg ? "show" : "";
+  el.textContent = msg || "";
+  if(retry){
+    const b = document.createElement("button");
+    b.textContent = "Try again"; b.onclick = load; el.append(document.createElement("br"), b);
+  }
+}
+
+function draw(){
+  candleSeries.setData(state.candles);
+  volumeSeries.setData(state.candles.map(volBar));
+  // Hook for oscillators: compute from state.candles here and set data on a series in pane 1
+}
+
+async function fetchCandles(coin, tf, endTime){
+  const rows = await info({type:"candleSnapshot",
+    req:{coin, interval:tf, startTime:endTime - TF[tf]*BATCH, endTime}});
+  return (rows || []).map(parse);
+}
+
+async function load(){
+  const seq = ++state.seq;
+  Object.assign(state,{candles:[], ready:false, noMore:false, loadingOlder:false});
+  draw(); header(); legend(); status("Loading candles");
+  history.replaceState(null,"","#" + new URLSearchParams({s:state.coin, tf:state.tf}));
+  subscribe();
+  try{
+    const data = await fetchCandles(state.coin, state.tf, Date.now());
+    if(seq !== state.seq) return;           // user already switched
+    state.candles = data; state.ready = true;
+    const p = decimals(data.at(-1)?.close);
+    candleSeries.applyOptions({priceFormat:{type:"price", precision:p, minMove:10**-p}});
+    draw();
+    chart.priceScale("right").applyOptions({autoScale:true});
+    const bars = window.innerWidth < 600 ? 70 : 160;
+    chart.timeScale().setVisibleLogicalRange({from:data.length - bars, to:data.length + 6});
+    header(); legend(data.at(-1));
+    status(data.length ? "" : "No trades in this market yet. Pick another market or a longer timeframe.");
+  }catch(e){
+    if(seq === state.seq) status("Couldn't load candles. " + e.message, true);
+  }
+}
+
+// Fetch more history when you scroll left. Hyperliquid only serves the latest 5000 candles.
+async function loadOlder(){
+  if(!state.ready || state.loadingOlder || state.noMore || !state.candles.length) return;
+  state.loadingOlder = true;
+  const seq = state.seq;
+  try{
+    const first = state.candles[0].time;
+    const older = (await fetchCandles(state.coin, state.tf, first*1000 - 1)).filter(c => c.time < first);
+    if(seq !== state.seq) return;
+    if(!older.length) state.noMore = true;
+    else { state.candles = older.concat(state.candles); draw(); }
+  }catch(e){ console.warn(e); await new Promise(r => setTimeout(r,5000)); }
+  if(seq === state.seq) state.loadingOlder = false;
+}
+
+/* ---------- live updates ---------- */
+let ws, sub, retryMs = 1000;
+function send(method, subscription){
+  if(ws?.readyState === 1) ws.send(JSON.stringify({method, subscription}));
+}
+function subscribe(){
+  if(sub) send("unsubscribe", sub);
+  sub = {type:"candle", coin:state.coin, interval:state.tf};
+  send("subscribe", sub);
+}
+function connect(){
+  ws = new WebSocket(WS_URL);
+  ws.onopen = () => {
+    const reconnect = retryMs > 1000;
+    retryMs = 1000; $("live").textContent = "Live";
+    if(sub) send("subscribe", sub);
+    if(reconnect) refresh();
+  };
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if(m.channel !== "candle" || !state.ready) return;
+    const k = m.data;
+    if(k.s !== state.coin || k.i !== state.tf) return;
+    apply(parse(k));
+  };
+  ws.onclose = () => {
+    $("live").textContent = "Reconnecting";
+    retryMs = Math.min(retryMs*2, 30000);
+    setTimeout(connect, retryMs);
+  };
+}
+setInterval(() => { if(ws?.readyState === 1) ws.send('{"method":"ping"}'); }, 45000);
+
+function apply(c){
+  const last = state.candles.at(-1);
+  if(last && c.time < last.time) return;
+  if(last && c.time === last.time) state.candles[state.candles.length-1] = c;
+  else state.candles.push(c);
+  candleSeries.update(c); volumeSeries.update(volBar(c));
+  status(""); header(); legend(c);
+}
+
+// Fill any gap after the connection drops or the tab sleeps
+async function refresh(){
+  if(!state.ready) return;
+  const seq = state.seq;
+  try{
+    const data = await fetchCandles(state.coin, state.tf, Date.now());
+    if(seq !== state.seq || !data.length) return;
+    const older = state.candles.filter(c => c.time < data[0].time);
+    const gap = older.length && data[0].time - older.at(-1).time > TF[state.tf]/1000;
+    state.candles = gap ? data : older.concat(data);
+    if(gap) state.noMore = false;
+    draw(); header(); legend(state.candles.at(-1));
+  }catch(e){ console.warn(e); }
+}
+document.addEventListener("visibilitychange", () => { if(!document.hidden) refresh(); });
+
+/* ---------- market list ---------- */
+async function loadMarkets(){
+  const perps = async dex => {
+    const [meta, ctx] = await info({type:"metaAndAssetCtxs", ...(dex && {dex})});
+    return meta.universe.map((u,i) => ({
+      coin:u.name, label:u.name.replace(/^xyz:/,""), kind:dex ? "trade.xyz" : "Perps",
+      vol:+ctx[i]?.dayNtlVlm || 0, prev:+ctx[i]?.prevDayPx || 0, dead:u.isDelisted
+    })).filter(m => !m.dead);
+  };
+  const spot = async () => {
+    const [meta, ctx] = await info({type:"spotMetaAndAssetCtxs"});
+    const tokens = new Map(meta.tokens.map(t => [t.index, t.name]));
+    const byCoin = new Map(ctx.map(c => [c.coin, c]));
+    return meta.universe.map(u => {
+      const c = byCoin.get(u.name);
+      return {coin:u.name, label:u.tokens.map(t => tokens.get(t)).join("/"), kind:"Spot",
+        vol:+c?.dayNtlVlm || 0, prev:+c?.prevDayPx || 0};
+    }).filter(m => m.vol > 0);
+  };
+  const results = await Promise.allSettled([perps(), perps("xyz"), spot()]);
+  markets = results.flatMap(r => r.status === "fulfilled" ? r.value : []).sort((a,b) => b.vol - a.vol);
+  header(); renderList();
+}
+
+const filtered = () => {
+  const q = $("search").value.trim().toLowerCase();
+  return markets.filter(m => (tab === "All" || m.kind === tab) && m.label.toLowerCase().includes(q))
+    .sort((a,b) => (b.label.toLowerCase() === q) - (a.label.toLowerCase() === q));
+};
+
+function renderList(){
+  const list = $("list"); list.textContent = "";
+  const rows = filtered();
+  if(!rows.length){
+    list.innerHTML = `<li class="empty">${markets.length ? "No markets match. Try a shorter search." : "Market list not loaded yet. Close and reopen to retry."}</li>`;
+    return;
+  }
+  for(const m of rows){
+    const li = document.createElement("li"), b = document.createElement("button");
+    if(m.coin === state.coin) b.className = "sel";
+    for(const [tag, text, cls] of [["span",m.label],["small",m.kind],["span","$" + compact(m.vol),"vol"]]){
+      const el = document.createElement(tag); el.textContent = text; if(cls) el.className = cls; b.append(el);
+    }
+    b.onclick = () => pick(m.coin);
+    li.append(b); list.append(li);
+  }
+}
+function pick(coin){ $("picker").close(); if(coin !== state.coin){ state.coin = coin; load(); } }
+
+function openPicker(){
+  $("search").value = ""; renderList(); $("picker").showModal(); $("search").focus();
+  if(!markets.length) loadMarkets();
+}
+$("symbolBtn").onclick = openPicker;
+$("search").oninput = renderList;
+$("search").onkeydown = e => { if(e.key === "Enter" && filtered()[0]) pick(filtered()[0].coin); };
+$("picker").onclick = e => { if(e.target === $("picker")) $("picker").close(); };
+document.addEventListener("keydown", e => { if(e.key === "/" && !$("picker").open){ e.preventDefault(); openPicker(); } });
+
+for(const name of ["All","Perps","trade.xyz","Spot"]){
+  const b = document.createElement("button");
+  b.textContent = name; b.setAttribute("aria-pressed", name === tab);
+  b.onclick = () => {
+    tab = name;
+    for(const x of $("tabs").children) x.setAttribute("aria-pressed", x === b);
+    renderList();
+  };
+  $("tabs").append(b);
+}
+for(const tf of Object.keys(TF)){
+  const b = document.createElement("button");
+  b.textContent = tf === "1d" ? "1D" : tf; b.dataset.tf = tf; b.setAttribute("aria-pressed", tf === state.tf);
+  b.onclick = () => {
+    if(tf === state.tf) return;
+    state.tf = tf;
+    for(const x of $("timeframes").children) x.setAttribute("aria-pressed", x === b);
+    load();
+  };
+  $("timeframes").append(b);
+}
+
+if(!LC){
+  status("The chart library didn't load. Check your connection or ad blocker, then reload.");
+} else {
+  buildChart();
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", theme);
+  connect();
+  load();
+  loadMarkets();
+}
+</script>
+</body>
+</html>
